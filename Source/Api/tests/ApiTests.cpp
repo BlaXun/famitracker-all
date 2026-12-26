@@ -21604,10 +21604,10 @@ void TestFreeConnection()
 		const Json Free = Body(HandleMcp(Ask, Config, Tools));
 		const Json *pFree = Free.Get("result")->Get("tools");
 		CHECK(pFree != 0 && pFree->Size() == ToolSet::FreeTools().size() && Tools.Extras().size() == 3u);
-		static const char *const OUT[] = { "what_next", "check_song", "review_arrangement", "polish", "mix", "grow_melody", "finish_song",
+		static const char *const LEFT_OUT[] = { "what_next", "check_song", "review_arrangement", "polish", "mix", "grow_melody", "finish_song",
 			"get_recipe", "song_shape", "add_chords_and_bass", "make_groove", "references" };
-		for (size_t i = 0; i < sizeof(OUT) / sizeof(OUT[0]); ++i)
-			Check(!ToolSet::IsFreeTool(OUT[i]), OUT[i], __LINE__);
+		for (size_t i = 0; i < sizeof(LEFT_OUT) / sizeof(LEFT_OUT[0]); ++i)
+			Check(!ToolSet::IsFreeTool(LEFT_OUT[i]), LEFT_OUT[i], __LINE__);
 		for (size_t i = 0; pFree != 0 && i < pFree->Size(); ++i) {
 			CHECK_EQ(pFree->At(i).Get("name")->String(), ToolSet::FreeTools()[i]);
 			Check(!ToolSet::NamesOtherTool(pFree->At(i).Get("description")->String(), Tools.NotFreeTools()) &&
