@@ -21580,6 +21580,133 @@ int WarningCount(const std::string &Text)
 	return Count;
 }
 
+// The free connection (/mcp/free, FreeSet.cpp): the tools that do as they're told, short instructions without rules of
+// taste, notes written as given (between the rows too), and the guided connections as they were
+ToolResult RunFree(FakeSong &Song, const char *Tool, const std::string &Arguments)
+{
+	ToolSet Tools(Song);
+	Caller Who;
+	Who.Free = true;
+	return Tools.Call(Tool, Parse(Arguments), Who);
+}
+
+void TestFreeConnection()
+{
+	McpConfig Config;
+	Config.Port = 46600;
+	Config.Token = "secret";
+	{
+		// Its list: FreeTools in order, none of the tools that write, judge or plan the music, no text that names one
+		FakeSong Song(1);
+		ToolSet Tools(Song);
+		HttpRequest Ask = Post("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+		Ask.Target = "/mcp/free";
+		const Json Free = Body(HandleMcp(Ask, Config, Tools));
+		const Json *pFree = Free.Get("result")->Get("tools");
+		CHECK(pFree != 0 && pFree->Size() == ToolSet::FreeTools().size() && Tools.Extras().size() == 3u);
+		static const char *const OUT[] = { "what_next", "check_song", "review_arrangement", "polish", "mix", "grow_melody", "finish_song",
+			"get_recipe", "song_shape", "add_chords_and_bass", "make_groove", "references" };
+		for (size_t i = 0; i < sizeof(OUT) / sizeof(OUT[0]); ++i)
+			Check(!ToolSet::IsFreeTool(OUT[i]), OUT[i], __LINE__);
+		for (size_t i = 0; pFree != 0 && i < pFree->Size(); ++i) {
+			CHECK_EQ(pFree->At(i).Get("name")->String(), ToolSet::FreeTools()[i]);
+			Check(!ToolSet::NamesOtherTool(pFree->At(i).Get("description")->String(), Tools.NotFreeTools()) &&
+				!pFree->At(i).Get("description")->String().empty(), ToolSet::FreeTools()[i].c_str(), __LINE__);
+		}
+		// Its instructions: under a tenth of the full set's, and shorter than the first version's with its moods
+		Ask = Post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
+		Ask.Target = "/mcp/free/";
+		const Json Start = Body(HandleMcp(Ask, Config, Tools));
+		CHECK_EQ(Start.Get("result")->Get("instructions")->String(), ToolSet::FreeInstructions());
+		CHECK(ToolSet::FreeInstructions().size() * 10 < ToolSet::Instructions().size());
+		CHECK(!ToolSet::NamesOtherTool(ToolSet::FreeInstructions(), Tools.NotFreeTools()));
+		CHECK(Start.Get("result")->Get("capabilities")->Get("prompts") == 0);
+		Ask = Post("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"check_song\",\"arguments\":{}}}");
+		Ask.Target = "/mcp/free";
+		CHECK_HAS(Body(HandleMcp(Ask, Config, Tools)).Get("error")->Get("message")->String(), "free connection (/mcp/free)");
+		// Its own tools are in no other list
+		Ask = Post("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"write_parts\",\"arguments\":{}}}");
+		CHECK_HAS(Body(HandleMcp(Ask, Config, Tools)).Get("error")->Get("message")->String(), "Unknown tool: write_parts");
+		CHECK(!Tools.Has("write_parts") && !Tools.Has("read_rows") && !Tools.Has("write_rows"));
+	}
+	{
+		// The whole band in one call and one undo: a chord over three channels, a voice resting, steps with chords
+		FakeSong Song;
+		Song.Info.DirectChanges = true;
+		const ToolResult Result = RunFree(Song, "write_parts", "{\"parts\": [{\"channels\": [\"VRC6 Pulse 1\", \"VRC6 Pulse 2\", \"Pulse 1\"], "
+			"\"instrument\": [\"soft lead\", \"soft lead\", \"pluck\"], \"notes\": [{\"bar\": 1, \"pitch\": \"C-4/A-3/F-3\", \"beats\": 1, "
+			"\"volume\": [15, 9, 7]}, {\"bar\": 1, \"beat\": 2, \"pitch\": [\"D-4\", null, \"G-3\"], \"beats\": 1}]}, "
+			"{\"channels\": [\"Triangle\", \"Sawtooth\"], \"instrument\": [\"bass\", \"strings\"], \"notes\": \"2: C3/C2 - G3/. - C3/C2 - - - |\"}]}");
+		CheckText(!Result.IsError, Result.Text, "write_parts", __LINE__);
+		CHECK_HAS(Result.Text, "5 channels written. One Ctrl+Z in FamiTracker undoes all of it.");
+		CHECK(Song.Rows[5][0].Pitch() == 48 && Song.Rows[6][0].Pitch() == 45 && Song.Rows[0][0].Pitch() == 41);
+		CHECK(Song.Rows[5][0].Volume == 15 && Song.Rows[6][0].Volume == 9 && Song.Rows[0][0].Volume == 7);
+		CHECK(Song.Rows[5][4].Pitch() == 50 && !Song.Rows[6][4].HasNote() && Song.Rows[0][4].Pitch() == 43);
+		CHECK(Song.Rows[2][16].Pitch() == 36 && Song.Rows[2][20].Pitch() == 43 && Song.Rows[7][16].Pitch() == 24 && !Song.Rows[7][20].HasNote());
+		std::string Message;
+		CHECK(Song.Undo(Message) && !Song.Rows[5][0].HasNote() && !Song.Rows[2][16].HasNote());
+	}
+	{
+		// A part that can't be written: nothing is
+		FakeSong Song;
+		Song.Info.DirectChanges = true;
+		const ToolResult Result = RunFree(Song, "write_parts", "{\"parts\": [{\"channel\": \"Triangle\", \"instrument\": \"bass\", \"notes\": "
+			"[{\"bar\": 1, \"pitch\": \"C-3\", \"beats\": 1}]}, {\"channel\": \"Pulse 1\", \"instrument\": \"pluck\", \"notes\": "
+			"[{\"bar\": 1, \"pitch\": \"H-3\", \"beats\": 1}]}]}");
+		CHECK(Result.IsError);
+		CHECK_HAS(Result.Text, "Part 2: Note 1: \"H-3\" isn't a note.");
+		CHECK(!Song.Rows[2][0].HasNote());
+		CHECK_HAS(RunFree(Song, "write_parts", "{\"parts\": [{\"channel\": \"Triangle\", \"note\": []}]}").Text, "Part 1 has no \"note\"");
+	}
+	{
+		// Beats between the rows wait there (speed 6: a triplet's second and third at 2 and 4 ticks); as before elsewhere
+		const std::string Triplet = "{\"channel\": \"VRC6 Pulse 1\", \"instrument\": \"Lead\", \"notes\": [{\"bar\": 1, \"beat\": 1, \"pitch\": "
+			"\"C-4\", \"beats\": 0.3333}, {\"bar\": 1, \"beat\": 1.3333, \"pitch\": \"E-4\", \"beats\": 0.3333}, {\"bar\": 1, \"beat\": 1.6667, "
+			"\"pitch\": \"G-4\", \"beats\": 0.3333}]}";
+		FakeSong Song;
+		Song.Info.DirectChanges = true;
+		const ToolResult Result = RunFree(Song, "write_notes", Triplet);
+		CheckText(!Result.IsError && Result.Text.find("rounded") == std::string::npos, Result.Text, "a triplet", __LINE__);
+		CHECK(Song.Rows[5][1].Pitch() == 52 && HasEffectAt(Song, 5, 1, EFF_DELAY, 2));
+		CHECK(Song.Rows[5][2].Pitch() == 55 && HasEffectAt(Song, 5, 2, EFF_DELAY, 4));
+		CHECK(!HasEffectAt(Song, 5, 0, EFF_DELAY, 0));
+		FakeSong Guided;
+		Guided.Info.DirectChanges = true;
+		CHECK_HAS(Run(Guided, "write_notes", Triplet).Text, "rounded to the nearest row");
+		CHECK_HAS(RunFree(Song, "write_notes", "{\"channel\": \"VRC6 Pulse 1\", \"instrument\": \"Lead\", \"notes\": [{\"bar\": 1, \"beat\": 1, "
+			"\"pitch\": \"C-4\", \"beats\": 0.125}, {\"bar\": 1, \"beat\": 1.125, \"pitch\": \"D-4\", \"beats\": 0.125}]}").Text,
+			"set_meter with more rows_per_beat");
+	}
+	{
+		// High, leaping, off any key: written without a word against it, where the guided connection warns
+		const std::string High = "{\"channel\": \"VRC6 Pulse 1\", \"instrument\": \"Lead\", \"notes\": \"1: E5 F#5 A#5 C6 B4 D#5 G5 C#6 | E5 F#5 A#5 "
+			"C6 B4 D#5 G5 C#6\"}";
+		FakeSong Song, Guided;
+		Song.Info.DirectChanges = Guided.Info.DirectChanges = true;
+		CHECK(WarningCount(RunFree(Song, "write_notes", High).Text) == 0);
+		CHECK(WarningCount(Run(Guided, "write_notes", High).Text) > 0);
+		CHECK(Song.Rows[5] == Guided.Rows[5]);
+	}
+	{
+		// Rows as FamiTracker has them: written, read back the same, bad ones named
+		FakeSong Song;
+		Song.Info.DirectChanges = true;
+		const std::string Rows = "C-4 00 F 047 V02\\n*2\\n... .. 8 ... Q31\\nG#4\\n===\\n.\\n---";
+		const ToolResult Wrote = RunFree(Song, "write_rows", "{\"channel\": \"VRC6 Pulse 1\", \"from_bar\": 2, \"rows\": \"" + Rows + "\"}");
+		CheckText(!Wrote.IsError, Wrote.Text, "write_rows", __LINE__);
+		CHECK_HAS(Wrote.Text, "8 rows (2 notes) on VRC6 Pulse 1, bar 2");
+		CHECK(Song.Rows[5][16].Pitch() == 48 && Song.Rows[5][16].Instrument == 0 && Song.Rows[5][16].Volume == 15);
+		CHECK(HasEffectAt(Song, 5, 16, EFF_ARPEGGIO, 0x47) && HasEffectAt(Song, 5, 16, EFF_DUTY_CYCLE, 2));
+		CHECK(Song.Rows[5][19].Volume == 8 && Song.Rows[5][19].Effect[0] == EFF_NONE && Song.Rows[5][19].Effect[1] == EFF_SLIDE_UP);
+		CHECK(Song.Rows[5][21].Note == NOTE_RELEASE && Song.Rows[5][22].IsEmpty() && Song.Rows[5][23].Note == NOTE_HALT);
+		const std::string Read = RunFree(Song, "read_rows", "{\"channel\": \"VRC6 Pulse 1\", \"from_bar\": 2, \"to_bar\": 2}").Text;
+		CHECK_HAS(Read, "\nC-4 00 F 047 V02\n*2\n... .. 8 ... Q31\nG#4 .. .\n=== .. .\n.\n--- .. .\n*8");
+		CHECK_HAS(RunFree(Song, "write_rows", "{\"channel\": \"VRC6 Pulse 1\", \"rows\": \"C-4 3F\"}").Text, "one of the song's instruments");
+		CHECK_HAS(RunFree(Song, "write_rows", "{\"channel\": \"VRC6 Pulse 1\", \"rows\": \"X-4\"}").Text, "Row 1 (\"X-4\")");
+		CHECK_HAS(RunFree(Song, "write_rows", "{\"channel\": \"VRC6 Pulse 1\", \"rows\": \"C-4 00 F L02\"}").Text, "Row 1");
+	}
+}
+
 // The call the first warning (from At) gives as its fix, "Fix: tool {...}": the tool and its arguments
 bool FixOf(const std::string &Text, std::string &Tool, std::string &Arguments, size_t At = 0)
 {
@@ -33261,6 +33388,7 @@ int main()
 	RUN(TestWhatNextChoices);
 	RUN(TestWhatNextCore);
 	RUN(TestCoreSet);
+	RUN(TestFreeConnection);
 	RUN(TestWhatNextDraft);
 	RUN(TestWritingWarnings);
 	RUN(TestFinishSong);

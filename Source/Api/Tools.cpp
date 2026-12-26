@@ -408,6 +408,8 @@ public:
 	Timing Time;
 	std::vector<std::string> Remarks;	// told along with the result
 	bool Texture = false;	// style atmospheric (TextureArg): a track of texture over tune, whose checks don't ask for a lead
+	bool Free = false;		// the free connection (Caller::Free): notes between the rows by Gxx, no advice on what's written
+	bool AsWritten = false;	// changes go in exactly as worked out: no nudges against clicks (SmoothChanges)
 
 private:
 	void Unhide()
@@ -2558,7 +2560,8 @@ std::string Commit(Session &S, std::vector<Change> &Changes, int First, bool AsC
 			throw Problem(Why);
 		std::vector<Change> Writing = Changes;
 		int Start = First;
-		SmoothChanges(S, Writing, Start, Smoothed);
+		if (!S.AsWritten)
+			SmoothChanges(S, Writing, Start, Smoothed);
 		KeepLoopPans(S, Writing, Start, Smoothed);
 		std::vector<ChannelCells> Parts;
 		for (size_t i = 0; i < Writing.size(); ++i) {
@@ -2641,7 +2644,8 @@ std::string Commit(Session &S, std::vector<Change> &Changes, int First, bool AsC
 			Result += " (Changes arrive as clips: the user hasn't allowed direct changes in File > Connect Claude Code.)";
 		std::vector<Change> Placed = Changes;
 		int Start = First;
-		SmoothChanges(S, Placed, Start, Smoothed, false);
+		if (!S.AsWritten)
+			SmoothChanges(S, Placed, Start, Smoothed, false);
 		for (size_t i = 0; i < Smoothed.size(); ++i)
 			Result += "\nNote: " + Smoothed[i];
 	}
@@ -3261,6 +3265,44 @@ bool SameEffects(const Cell &A, const Cell &B)
 std::vector<std::string> WritingWarnings(Session &S, int Channel, const std::vector<Cell> &Cells,
 	const std::vector<std::pair<int, int> > &Spans, bool Direct, bool Core, const StepLine *pLine);
 std::string WarningLines(const std::vector<std::string> &Warnings);
+std::vector<int> RowFramesOf(Session &S);
+
+// On the free connection, a place between two rows: the row before it and the ticks to wait there (Gxx), so triplets and
+// pushed notes land where they were written rather than on the nearest row. RowFrames: RowFramesOf's, worked out once
+void PlaceBetweenRows(Session &S, std::vector<int> &RowFrames, int Bar, double Beat, int &Row, int &Ticks)
+{
+	const double Place = S.Time.BarStart(Bar) + (Beat - 1.0) * S.Time.RowsPerBeat;
+	Row = static_cast<int>(std::floor(Place + 1e-6));
+	if (RowFrames.empty())
+		RowFrames = RowFramesOf(S);
+	const int Frames = Row < static_cast<int>(RowFrames.size()) ? RowFrames[static_cast<size_t>(Row)] : std::max(1, S.Song.Speed);
+	Ticks = static_cast<int>(std::floor((Place - Row) * Frames + 0.5));
+	if (Ticks >= Frames) {
+		++Row;
+		Ticks = 0;
+	}
+	Ticks = std::max(0, Ticks);
+}
+
+// What the free connection says of a part: only that notes don't play at all, their instrument being another chip's
+std::vector<std::string> SilentNotes(Session &S, int Channel, const std::vector<Cell> &Cells, int First, int End)
+{
+	std::vector<std::string> Out;
+	const ChannelInfo &Info = S.Channel(Channel);
+	if (!IsMelodic(Info))
+		return Out;
+	const std::vector<NoteInfo> Part = NotesIn(ReadNotes(Cells, Info.EffectColumns), First, End);
+	std::map<int, int> Uses;
+	for (size_t i = 0; i < Part.size(); ++i)
+		++Uses[Part[i].Instrument];
+	for (std::map<int, int>::const_iterator it = Uses.begin(); it != Uses.end(); ++it) {
+		const InstrumentInfo *pSound = FindInstrument(S.Song, it->first);
+		if (pSound != 0 && pSound->Chip != InstrumentChip(Info))
+			Out.push_back(Format("%s plays %s, an instrument for the %s, on %s: FamiTracker skips those notes.", Info.FullName().c_str(),
+				InstrumentLabel(S.Song, it->first).c_str(), pSound->Chip.c_str(), Plural(it->second, "note", "notes").c_str()));
+	}
+	return Out;
+}
 
 // What write_notes says of a token the noise channel can't play (Steps: in a line of steps). A pitch with an octave
 // ("F#3", a guess at FamiTracker's "F-#") is told apart: FamiTracker would play it as the noise pitch of its note counted
@@ -3692,8 +3734,8 @@ std::string WriteNotesInSteps(Session &S, const Json &Args, bool Core = false)
 	}
 	// What a composer would want to hear of at once: notes out of range or out of the key, a bass that leaves its channel
 	// nearly silent, a sound the channel doesn't play as it's meant
-	const std::vector<std::string> Guard = WritingWarnings(S, Channel, Work, std::vector<std::pair<int, int> >(1, std::make_pair(First,
-		End)), DirectChange, Core, &Line);
+	const std::vector<std::string> Guard = S.Free ? SilentNotes(S, Channel, Work, First, End) :
+		WritingWarnings(S, Channel, Work, std::vector<std::pair<int, int> >(1, std::make_pair(First, End)), DirectChange, Core, &Line);
 	for (const std::string &Said : { ChosenInstrumentsText(S, Chosen), OwnKindsText(S, Channel, OwnKinds),
 		GrowthText(S, RangeFirst + static_cast<int>(Changes[0].Cells.size()), DirectChange) })
 		if (!Said.empty())
@@ -3833,7 +3875,8 @@ std::string WriteNotes(Session &S, const Json &Args, bool Core)
 
 	std::vector<PartNote> Notes;
 	std::vector<std::string> Warnings;
-	bool Rounded = false;
+	bool Rounded = false, Between = false;
+	std::vector<int> RowFrames;	// (PlaceBetweenRows)
 	int FirstBar = S.MaxBars() + 1, LastRow = 0;
 	for (size_t i = 0; i < pNotes->Size(); ++i) {
 		const Json &Item = pNotes->At(i);
@@ -3849,12 +3892,20 @@ std::string WriteNotes(Session &S, const Json &Args, bool Core)
 		if (!S.Time.PositionToRow(Bar, Beat, Row, Exact))
 			throw Problem(Format("%s: beat %s is past the end of bar %d (%d beats).", Which.c_str(), FormatNumber(Beat).c_str(), Bar,
 				S.Time.BeatsPerBar(Bar)));
-		if (!Exact)
+		int Ticks = 0;	// after the row, on the free connection
+		if (!Exact && S.Free) {
+			PlaceBetweenRows(S, RowFrames, Bar, Beat, Row, Ticks);
+			Between = Between || Ticks > 0;
+		}
+		else if (!Exact)
 			Rounded = true;
 		if (Arg(Item, "beats") == 0)
 			throw Problem(Which + " needs its length in beats (\"beats\": 1).");
-		const int Rows = S.Time.BeatsToRows(NumberArg(Item, "beats", 1.0, 0.001, 1024.0), Exact);
-		if (!Exact)
+		const double Beats = NumberArg(Item, "beats", 1.0, 0.001, 1024.0);
+		int Rows = S.Time.BeatsToRows(Beats, Exact);
+		if (S.Free)	// to the row nearest where it ends, counted from where it starts between the rows
+			Rows = std::max(1, static_cast<int>(std::floor(S.Time.BarStart(Bar) + (Beat - 1.0 + Beats) * S.Time.RowsPerBeat + 0.5)) - Row);
+		else if (!Exact)
 			Rounded = true;
 		if (Row + Rows > MaxRows)
 			throw Problem(Format("%s runs past the longest a song can be (%d bars).", Which.c_str(), S.MaxBars()));
@@ -3907,8 +3958,12 @@ std::string WriteNotes(Session &S, const Json &Args, bool Core)
 				if (!ParseChannelEffect(pEffects->At(e).String(), Info, S.Song.Speed, Effect, Param, Why))
 					throw Problem(Which + ": " + Why + " (the effects tool explains them all.)");
 				Note.Effects.push_back(std::make_pair(Effect, Param));
+				if (Effect == EFF_DELAY)
+					Ticks = 0;	// the note's own
 			}
 		}
+		if (Ticks > 0)
+			Note.Effects.push_back(std::make_pair(static_cast<int>(EFF_DELAY), Ticks));
 		// Effects later in the note (a fade into its tail, a slide, a vibrato coming in), and where it ends
 		auto ReadEffects = [&](const Json &List, const std::string &Where, std::vector<std::pair<int, int> > &Into) {
 			if (!List.IsArray() || List.Size() == 0)
@@ -3966,11 +4021,15 @@ std::string WriteNotes(Session &S, const Json &Args, bool Core)
 	std::stable_sort(Notes.begin(), Notes.end(), [](const PartNote &a, const PartNote &b) { return a.Row < b.Row; });
 	for (size_t i = 0; i + 1 < Notes.size(); ++i) {
 		if (Notes[i + 1].Row == Notes[i].Row)
-			throw Problem(Format("Two notes start at %s; a channel plays one note at a time.", S.Time.Position(Notes[i].Row).c_str()));
+			throw Problem(Format("Two notes start at %s; a channel plays one note at a time.", S.Time.Position(Notes[i].Row).c_str()) +
+				(Between ? Format(" (A row holds one note, and there are %d rows a beat: set_meter with more rows_per_beat, before "
+				"any notes are written, gives finer ones.)", S.Time.RowsPerBeat) : std::string()));
 		if (Notes[i].Row + Notes[i].Rows > Notes[i + 1].Row) {
+			const bool Rounding = S.Free && Notes[i].Row + Notes[i].Rows - Notes[i + 1].Row == 1;	// ends within the next one's row
 			Notes[i].Rows = Notes[i + 1].Row - Notes[i].Row;
-			Warnings.push_back(Format("The note at %s overlapped the next one and was shortened; a channel plays one note at a time.",
-				S.Time.Position(Notes[i].Row).c_str()));
+			if (!Rounding)
+				Warnings.push_back(Format("The note at %s overlapped the next one and was shortened; a channel plays one note at a time.",
+					S.Time.Position(Notes[i].Row).c_str()));
 		}
 	}
 	// A note that runs on past the song's end ends with it, as the song's last note does (it rings on as the song goes
@@ -4138,12 +4197,315 @@ std::string WriteNotes(Session &S, const Json &Args, bool Core)
 	if (After.size() < First + Out.size())
 		After.resize(First + Out.size());
 	std::copy(Out.begin(), Out.end(), After.begin() + First);
-	const std::vector<std::string> Guard = WritingWarnings(S, Channel, After, Pieces, DirectChange, Core, 0);
+	const std::vector<std::string> Guard = S.Free ? SilentNotes(S, Channel, After, First, End) :
+		WritingWarnings(S, Channel, After, Pieces, DirectChange, Core, 0);
 	for (const std::string &Said : { ChosenInstrumentsText(S, Chosen), OwnKindsText(S, Channel, OwnKinds),
 		GrowthText(S, First + static_cast<int>(Out.size()), DirectChange) })
 		if (!Said.empty())
 			Warnings.push_back(Said);
 	return WithRemarks(S, Commit(S, Changes, First, AsClip, StringArg(Args, "clip_name"), What), Warnings) + WarningLines(Guard);
+}
+
+// The free connection's own tools
+
+// A chord as one text, "C-4/A-3/F-3": the voice for channel k ("." for none); a text without / is every voice's
+std::string VoiceOf(const std::string &Text, size_t k)
+{
+	if (Text.find('/') == std::string::npos)
+		return Text;
+	size_t Start = 0;
+	for (size_t i = 0;; ++i) {
+		const size_t Slash = Text.find('/', Start);
+		if (i == k)
+			return Trim(Text.substr(Start, Slash == std::string::npos ? std::string::npos : Slash - Start));
+		if (Slash == std::string::npos)
+			return ".";
+		Start = Slash + 1;
+	}
+}
+
+// The same for a value of a note or a part, which may be a list with one for each channel; null for a voice that has none
+Json VoiceOf(const Json &Value, size_t k)
+{
+	if (Value.IsArray())
+		return k < Value.Size() ? Value.At(k) : Json();
+	return Value.IsString() ? Json(VoiceOf(Value.String(), k)) : Value;
+}
+
+// A part's notes for channel k of its channels
+Json VoiceNotes(const Json &Notes, size_t k)
+{
+	if (Notes.IsString()) {
+		std::string Out, Token;
+		const std::string Text = Notes.String() + " ";
+		for (size_t i = 0; i < Text.size(); ++i) {
+			if (!std::isspace(static_cast<unsigned char>(Text[i])) && Text[i] != '|') {
+				Token += Text[i];
+				continue;
+			}
+			Out += VoiceOf(Token, k) + Text[i];
+			Token.clear();
+		}
+		return Json(Out);
+	}
+	Json Out = Json::MakeArray();
+	for (size_t i = 0; Notes.IsArray() && i < Notes.Size(); ++i) {
+		Json Note = Notes.At(i);
+		if (Note.IsObject()) {
+			static const char *const EACH[] = { "pitch", "volume", "instrument" };
+			bool Rests = false;
+			for (size_t e = 0; e < sizeof(EACH) / sizeof(EACH[0]); ++e) {
+				const Json *pValue = Note.Get(EACH[e]);
+				if (pValue == 0)
+					continue;
+				const Json Mine = VoiceOf(*pValue, k);
+				if (e == 0)
+					Rests = Mine.IsNull() || (Mine.IsString() && (Mine.String() == "." || Mine.String().empty()));
+				Note.Set(EACH[e], Mine);
+			}
+			if (Rests)
+				continue;
+		}
+		Out.Push(Note);
+	}
+	return Out;
+}
+
+std::string WritePartsTool(Session &S, const Json &Args)
+{
+	const Json *pParts = Arg(Args, "parts");
+	if (pParts == 0 || !pParts->IsArray() || pParts->Size() == 0)
+		throw Problem("write_parts needs parts, a list like [{\"channel\": \"VRC6 Pulse 1\", \"instrument\": \"soft lead\", \"notes\": [...]}, "
+			"{\"channels\": [\"VRC6 Pulse 2\", \"Pulse 1\"], \"notes\": \"C4/A3 - D4/B3 - |\"}].");
+	const bool Smooth = BoolArg(Args, "avoid_clicks", false);
+	struct Grouped {	// one Ctrl+Z for all of it; what a part that fails leaves is taken back after the call (AfterCall)
+		SongHost &Host;
+		explicit Grouped(SongHost &H) : Host(H) { Host.BeginGroup(); }
+		~Grouped() { Host.EndGroup(); }
+	} Group(S.Host());
+	static const char *const TAKES[] = { "channel", "channels", "notes", "instrument", "step", "from_bar", "to_bar" };
+	int Written = 0;
+	std::string Notes, Clips;
+	for (size_t p = 0; p < pParts->Size(); ++p) {
+		const Json &Part = pParts->At(p);
+		const std::string Which = Format("Part %d", static_cast<int>(p + 1));
+		if (!Part.IsObject())
+			throw Problem(Which + " should be an object with channel (or channels) and notes.");
+		for (size_t m = 0; m < Part.Members().size(); ++m) {
+			bool Known = false;
+			for (size_t t = 0; t < sizeof(TAKES) / sizeof(TAKES[0]); ++t)
+				Known = Known || Part.Members()[m].first == TAKES[t];
+			if (!Known)
+				throw Problem(Which + " has no \"" + ValidUtf8(Part.Members()[m].first) + "\". A part takes channel or channels, notes, "
+					"instrument, step, from_bar and to_bar.");
+		}
+		Json Channels = Json::MakeArray();
+		if (Part.Get("channels") != 0 && Part.Get("channels")->IsArray())
+			Channels = *Part.Get("channels");
+		else if (Part.Get("channel") != 0)
+			Channels.Push(*Part.Get("channel"));
+		if (Channels.Size() == 0 || Part.Get("notes") == 0)
+			throw Problem(Which + " needs channel (or channels, a list) and notes.");
+		for (size_t k = 0; k < Channels.Size(); ++k) {
+			Json One = Json::MakeObject();
+			One.Set("channel", Channels.At(k));
+			One.Set("notes", VoiceNotes(*Part.Get("notes"), k));
+			static const char *const SAME[] = { "step", "from_bar", "to_bar" };
+			for (size_t e = 0; e < sizeof(SAME) / sizeof(SAME[0]); ++e)
+				if (Part.Get(SAME[e]) != 0)
+					One.Set(SAME[e], *Part.Get(SAME[e]));
+			const Json *pInstrument = Part.Get("instrument");
+			const Json Instrument = pInstrument == 0 ? Json() : pInstrument->IsArray() ? VoiceOf(*pInstrument, k) : *pInstrument;
+			if (!Instrument.IsNull())
+				One.Set("instrument", Instrument);
+			Session Step(S.Host());
+			Step.Free = true;
+			Step.AsWritten = !Smooth;
+			std::string Text;
+			try {
+				Text = WriteNotes(Step, One, false);
+			}
+			catch (const Problem &P) {
+				throw Problem(Which + (Channels.Size() > 1 ? Format(", channel %d of its channels", static_cast<int>(k + 1)) : std::string()) +
+					": " + P.Text);
+			}
+			++Written;
+			// Each part's own notes and warnings, once
+			for (size_t At = Text.find('\n'); At != std::string::npos;) {
+				const size_t Next = Text.find('\n', At + 1);
+				const std::string Line = Text.substr(At, Next == std::string::npos ? std::string::npos : Next - At);
+				if (Notes.find(Line) == std::string::npos)
+					Notes += Line;
+				At = Next;
+			}
+			if (Text.compare(0, 13, "Saved as the ") == 0)
+				Clips += "\n" + Text.substr(0, Text.find('\n'));
+		}
+	}
+	if (!Clips.empty())
+		return Format("%s written, a clip each.", Plural(Written, "part", "parts").c_str()) + Clips + Notes;
+	return Format("Changed the song: %s written. One Ctrl+Z in FamiTracker undoes all of it.", Plural(Written, "channel", "channels").c_str()) +
+		Notes;
+}
+
+// Pattern rows as text, as FamiTracker shows them: "C-4 0A F 047 V02", ... for an empty column, --- a halt, === a release
+std::string RowText(const Cell &C, bool Noise)
+{
+	std::string Text = C.Note == NOTE_HALT ? "---" : C.Note == NOTE_RELEASE ? "===" : !C.HasNote() ? "..." :
+		Noise ? NoisePitchName(C.Pitch() % 16) : PitchName(C.Pitch());
+	Text += C.Instrument == NO_INSTRUMENT ? " .." : Format(" %02X", C.Instrument);
+	Text += C.Volume == NO_VOLUME ? " ." : Format(" %X", C.Volume);
+	int Last = -1;
+	for (int k = 0; k < EFFECT_COLUMNS; ++k)
+		if (C.Effect[k] != EFF_NONE)
+			Last = k;
+	for (int k = 0; k <= Last; ++k)
+		Text += C.Effect[k] == EFF_NONE ? std::string(" ...") : " " + EffectText(C.Effect[k], C.Param[k]);
+	return C.IsEmpty() ? std::string(".") : Text;
+}
+
+std::string ReadRowsTool(Session &S, const Json &Args)
+{
+	const int Channel = ChannelArg(S, Args, "channel");
+	int From, To;
+	BarRange(S, Args, From, To);
+	const int MAX_ROWS_READ = 1024;
+	const int First = S.Time.BarStart(From), End = std::min(S.Time.BarEnd(To), First + MAX_ROWS_READ);
+	const std::vector<Cell> &Cells = S.Cells(Channel);
+	std::string Text = Format("%s, bars %d-%d, %s a bar (%s a beat); each line a row: note, instrument, volume, effects. *N is N "
+		"empty rows.", S.Channel(Channel).FullName().c_str(), From, S.Time.BarOf(std::max(First, End - 1)), Plural(S.Time.RowsPerBar,
+		"row", "rows").c_str(), Plural(S.Time.RowsPerBeat, "row", "rows").c_str());
+	int Empty = 0;
+	auto Flush = [&]() {
+		if (Empty > 0)
+			Text += Empty == 1 ? std::string("\n.") : Format("\n*%d", Empty);
+		Empty = 0;
+	};
+	for (int r = First; r < End; ++r) {
+		const Cell C = r < static_cast<int>(Cells.size()) ? Cells[static_cast<size_t>(r)] : Cell();
+		if (C.IsEmpty())
+			++Empty;
+		else {
+			Flush();
+			Text += "\n" + RowText(C, S.Channel(Channel).Kind == KIND_NOISE);
+		}
+	}
+	Flush();
+	if (End < S.Time.BarEnd(To))
+		Text += Format("\n(%d rows a call: the rest starts at bar %d.)", MAX_ROWS_READ, S.Time.BarOf(End));
+	return Text;
+}
+
+std::string WriteRowsTool(Session &S, const Json &Args)
+{
+	const int Channel = ChannelArg(S, Args, "channel");
+	const ChannelInfo &Info = S.Channel(Channel);
+	const Json *pRows = Arg(Args, "rows");
+	std::vector<std::string> Lines;
+	if (pRows != 0 && pRows->IsString()) {
+		std::string Line;
+		const std::string Text = pRows->String() + "\n";
+		for (size_t i = 0; i < Text.size(); ++i) {
+			if (Text[i] != '\n') {
+				Line += Text[i];
+				continue;
+			}
+			if (!Trim(Line).empty())
+				Lines.push_back(Trim(Line));
+			Line.clear();
+		}
+	}
+	for (size_t i = 0; pRows != 0 && pRows->IsArray() && i < pRows->Size(); ++i) {
+		if (!pRows->At(i).IsString())
+			throw Problem("rows should be text, a line a row, or a list of such lines.");
+		Lines.push_back(Trim(pRows->At(i).String()));
+	}
+	if (Lines.empty())
+		throw Problem("write_rows needs rows: text with a line for each row, like \"C-4 0A F 047\", \".\" for an empty row, \"*7\" for "
+			"seven of them.");
+	const int Bar = IntArg(Args, "from_bar", 1, 1, S.MaxBars());
+	const int First = S.Time.BarStart(Bar) + IntArg(Args, "from_row", 1, 1, 256) - 1;
+	std::vector<Cell> Cells;
+	int Notes = 0;
+	for (size_t i = 0; i < Lines.size(); ++i) {
+		const std::string Which = Format("Row %d (\"%s\")", static_cast<int>(Cells.size() + 1), ValidUtf8(Lines[i]).c_str());
+		if (Lines[i].empty() || Lines[i] == ".") {
+			Cells.push_back(Cell());
+			continue;
+		}
+		if (Lines[i][0] == '*') {
+			const int Count = std::atoi(Lines[i].c_str() + 1);
+			if (Count < 1 || Count > 4096)
+				throw Problem(Which + ": * with how many empty rows, like *7.");
+			Cells.insert(Cells.end(), static_cast<size_t>(Count), Cell());
+			continue;
+		}
+		std::vector<std::string> Words;
+		std::string Word;
+		for (size_t c = 0; c <= Lines[i].size(); ++c) {
+			if (c < Lines[i].size() && !std::isspace(static_cast<unsigned char>(Lines[i][c])))
+				Word += Lines[i][c];
+			else if (!Word.empty()) {
+				Words.push_back(Word);
+				Word.clear();
+			}
+		}
+		if (Words.size() > static_cast<size_t>(3 + EFFECT_COLUMNS))
+			throw Problem(Which + Format(": a row is a note, an instrument, a volume and up to %d effects.", EFFECT_COLUMNS));
+		Cell C;
+		if (Words[0] == "---")
+			C.Note = NOTE_HALT;
+		else if (Words[0] == "===")
+			C.Note = NOTE_RELEASE;
+		else if (Words[0] != "...") {
+			int Pitch = 0;
+			std::string Drum;
+			if (!(Info.Kind == KIND_NOISE ? ParseNoisePitch(Words[0], Pitch, Drum) : ParsePitch(Words[0], Pitch)))
+				throw Problem(Which + ": the first column is a note (C-4" + (Info.Kind == KIND_NOISE ? ", on the noise channel 0-# to F-#" :
+					"") + "), --- (a halt), === (a release) or ... (nothing).");
+			C.SetPitch(Pitch);
+			++Notes;
+		}
+		if (Words.size() > 1 && Words[1] != "..") {
+			char *pEnd = 0;
+			const long Index = std::strtol(Words[1].c_str(), &pEnd, 16);
+			if (Words[1].size() != 2 || *pEnd != 0 || FindInstrument(S.Song, static_cast<int>(Index)) == 0)
+				throw Problem(Which + ": the second column is one of the song's instruments by its number (two hex digits, as get_song "
+					"lists them), or ..");
+			C.Instrument = static_cast<unsigned char>(Index);
+		}
+		if (Words.size() > 2 && Words[2] != ".") {
+			if (Words[2].size() != 1 || !std::isxdigit(static_cast<unsigned char>(Words[2][0])))
+				throw Problem(Which + ": the third column is a volume, 0 to F, or .");
+			C.Volume = static_cast<unsigned char>(std::strtol(Words[2].c_str(), 0, 16));
+		}
+		for (size_t w = 3; w < Words.size(); ++w) {
+			if (Words[w] == "...")
+				continue;
+			int Effect = EFF_NONE, Param = 0;
+			std::string Why;
+			if (!ParseChannelEffect(Words[w], Info, S.Song.Speed, Effect, Param, Why))
+				throw Problem(Which + ": " + Why);
+			C.Effect[w - 3] = static_cast<unsigned char>(Effect);
+			C.Param[w - 3] = static_cast<unsigned char>(Param);
+		}
+		Cells.push_back(C);
+	}
+	if (First + static_cast<int>(Cells.size()) > S.MaxRows())
+		throw Problem(Format("The rows run past the longest a song can be (%d bars).", S.MaxBars()));
+	S.AsWritten = true;
+	const int Last = First + static_cast<int>(Cells.size());
+	std::vector<Cell> After(S.Cells(Channel));
+	if (static_cast<int>(After.size()) < Last)
+		After.resize(static_cast<size_t>(Last));
+	std::copy(Cells.begin(), Cells.end(), After.begin() + First);
+	std::vector<Change> Changes(1);
+	Changes[0].Channel = Channel;
+	Changes[0].Cells = Cells;
+	const std::string What = Format("%s (%s) on %s, %s", Plural(static_cast<int>(Cells.size()), "row", "rows").c_str(),
+		Plural(Notes, "note", "notes").c_str(), Info.FullName().c_str(), RangeText(Bar, S.Time.BarOf(Last - 1)).c_str());
+	const std::vector<std::string> Silent = SilentNotes(S, Channel, After, First, Last);
+	return Commit(S, Changes, First, false, std::string(), What) + WarningLines(Silent);
 }
 
 std::string PlaceClipTool(Session &S, const Json &Args)
@@ -39509,7 +39871,38 @@ ToolSet::ToolSet(SongHost &Host) : m_Host(Host)
 			Tool.Idempotent = Idempotent;
 			Tools.push_back(Tool);
 		}
-	} AddTool = { m_Tools };
+	} AddTool = { m_Tools }, AddFree = { m_Extras };
+
+	// The free connection's own (/mcp/free, FreeSet.cpp), in no other list
+	AddFree("write_parts", "Write several parts at once",
+		"Writes any number of channels in one call (the whole band for a section, or the whole song), as one Ctrl+Z; if a part "
+		"can't be written, none is. Each part has a channel and notes as write_notes takes them: a list of {bar, beat, pitch, "
+		"beats, volume, instrument, effects, later_effects, end_effects, pan}, or text in steps from from_bar. For voices that "
+		"move together, give channels, a list, and chords: a pitch like \"C-4/A-3/F-3\" (or a list of pitches) gives the first "
+		"channel C-4, the second A-3, the third F-3; . rests one of them; in steps \"C4/A3/F3 - D4/B3/G3 - |\". volume and "
+		"instrument may be lists too, one for each channel. A beat may fall anywhere (1.3333, 2.6667): between rows the note "
+		"waits there with Gxx. What you write goes in as written.",
+		Schema()
+			.Add("parts", Prop("array", "The parts, each {channel or channels, notes, instrument, step, from_bar, to_bar}; from_bar and "
+				"to_bar are the bars it replaces, by default those its notes cover."), true)
+			.Add("avoid_clicks", Prop("boolean", "Nudge notes on the 2A03's pulses a few cents (Pxx) where their vibrato would restart the "
+				"wave with a click (default false).")),
+		false, true);
+	AddFree("read_rows", "Read pattern rows",
+		"A channel's rows as FamiTracker's pattern editor shows them, a line each: note, instrument (hex), volume (hex) and the "
+		"effect columns. *N stands for N empty rows. write_rows takes the same text.",
+		Schema().Add("channel", ChannelProp("Channel name or number."), true).Range(), true, false, true);
+	AddFree("write_rows", "Write pattern rows",
+		"Writes a channel's rows directly, everything FamiTracker can do: a line a row, \"C-4 0A F 047 V02\" (note, instrument in "
+		"hex as get_song numbers them, volume 0-F, up to four effects), ... .. . for columns left empty, --- a halt, === a "
+		"release, . an empty row, *7 seven of them. The rows become exactly these, speed changes, jumps and halts (Fxx, Bxx, Dxx, "
+		"Cxx) included, from from_bar on; the others stay.",
+		Schema()
+			.Add("channel", ChannelProp("Channel name or number."), true)
+			.Add("rows", Prop("string", "The rows, a line each."), true)
+			.Add("from_bar", BarProp("The bar the first row goes to (default 1)."))
+			.Add("from_row", Prop("integer", "The row in that bar it goes to, from 1 (default 1).")),
+		false, true);
 
 	AddTool("get_song", "Song overview",
 		"Overview of the song open in FamiTracker: title, tempo in BPM (at speed 1, a sound effect's pace, the frames a row "
@@ -41122,6 +41515,17 @@ ToolSet::ToolSet(SongHost &Host) : m_Host(Host)
 		true, false, true);
 }
 
+const ToolInfo *ToolSet::Find(const std::string &Name) const
+{
+	for (size_t i = 0; i < m_Tools.size(); ++i)
+		if (m_Tools[i].Name == Name)
+			return &m_Tools[i];
+	for (size_t i = 0; i < m_Extras.size(); ++i)
+		if (m_Extras[i].Name == Name)
+			return &m_Extras[i];
+	return 0;
+}
+
 bool ToolSet::Has(const std::string &Name) const
 {
 	for (size_t i = 0; i < m_Tools.size(); ++i)
@@ -41228,10 +41632,7 @@ static std::string NearestArgument(const Json &Properties, const std::string &Un
 
 std::string ToolSet::UnknownArguments(const std::string &Name, const Json &Arguments) const
 {
-	const ToolInfo *pTool = 0;
-	for (size_t i = 0; i < m_Tools.size() && pTool == 0; ++i)
-		if (m_Tools[i].Name == Name)
-			pTool = &m_Tools[i];
+	const ToolInfo *pTool = Find(Name);
 	if (pTool == 0 || !Arguments.IsObject())
 		return std::string();
 	const Json *pProperties = pTool->InputSchema.Get("properties");
@@ -41380,10 +41781,8 @@ void ToolSet::AfterCall(const std::string &Name, const Json &Args, long long Und
 	static const char *const ASIDE[] = { "export_for_game", "save_song", "soundtrack_notes", "study_nsf", "study_module",
 		"references", "send_file", "import_nsf", "select_track", "keep_version", "new_song", "open_song", "create_backup",
 		"restore_backup" };
-	bool ReadOnly = false;
-	for (size_t i = 0; i < m_Tools.size(); ++i)
-		if (m_Tools[i].Name == Name)
-			ReadOnly = m_Tools[i].ReadOnly;
+	const ToolInfo *pCalled = Find(Name);
+	bool ReadOnly = pCalled != 0 && pCalled->ReadOnly;
 	const bool Reads = ReadOnly;	// the tool's read-only hint
 	for (size_t i = 0; i < sizeof(ASIDE) / sizeof(ASIDE[0]); ++i)
 		ReadOnly = ReadOnly || Name == ASIDE[i];
@@ -41510,7 +41909,32 @@ ToolResult ToolSet::Call(const std::string &Name, const Json &Arguments, const C
 	if (Who.Core && !Result.Text.empty() && Result.Text[0] != '{' && Result.Text[0] != '[' && !(Arguments.IsObject() &&
 		StringArg(Arguments, "format") == "json"))
 		Result.Text = CoreReply(Result.Text, OtherTools());
+	// The free connection's replies: what was done, without the advice that names the tools it leaves out
+	if (Who.Free && !Result.Text.empty() && Result.Text[0] != '{' && Result.Text[0] != '[' && !(Arguments.IsObject() &&
+		StringArg(Arguments, "format") == "json"))
+		Result.Text = CoreReply(Result.Text, NotFreeTools());
 	return Result;
+}
+
+std::vector<std::string> ToolSet::NotFreeTools() const
+{
+	std::vector<std::string> Others;
+	for (size_t i = 0; i < m_Tools.size(); ++i)
+		if (!IsFreeTool(m_Tools[i].Name))
+			Others.push_back(m_Tools[i].Name);
+	return Others;
+}
+
+std::vector<ToolInfo> ToolSet::FreeList() const
+{
+	const std::vector<std::string> Others = NotFreeTools();
+	std::vector<ToolInfo> Out;
+	for (size_t i = 0; i < FreeTools().size(); ++i) {
+		const ToolInfo *pTool = Find(FreeTools()[i]);
+		if (pTool != 0)
+			Out.push_back(FreeInfo(*pTool, Others));
+	}
+	return Out;
 }
 
 std::vector<std::string> ToolSet::OtherTools() const
@@ -41558,6 +41982,7 @@ ToolResult ToolSet::CallTool(const std::string &Name, const Json &Arguments, con
 			return Result;
 		}
 		Session S(m_Host);
+		S.Free = S.AsWritten = Who.Free;
 		// On the small set the checks answer short, a local model's context being small, unless asked for the full reply
 		Json Checked = Args;
 		if (Who.Core && Arg(Args, "format") == 0 && (Name == "review_arrangement" || Name == "check_song" || Name == "measure_mix" ||
@@ -41575,6 +42000,9 @@ ToolResult ToolSet::CallTool(const std::string &Name, const Json &Arguments, con
 		else if (Name == "check_exercise") Result.Text = CheckExerciseTool(S, Args);
 		else if (Name == "read_notes") Result.Text = ReadChannel(S, Args);
 		else if (Name == "write_notes") Result.Text = WriteNotes(S, Args, Who.Core);
+		else if (Name == "write_parts" && Who.Free) Result.Text = WritePartsTool(S, Args);
+		else if (Name == "read_rows" && Who.Free) Result.Text = ReadRowsTool(S, Args);
+		else if (Name == "write_rows" && Who.Free) Result.Text = WriteRowsTool(S, Args);
 		else if (Name == "place_clip") Result.Text = PlaceClipTool(S, Args);
 		else if (Name == "add_instrument") Result.Text = AddInstrumentTool(S, Args);
 		else if (Name == "design_instrument") Result.Text = DesignInstrumentTool(S, Args);

@@ -148,6 +148,49 @@ tools, for local models** in the dialog and its addresses end in
 `/mcp/core`. Both sets are always there; each client picks one by its
 address.
 
+### Composing freely: `/mcp/free`
+
+The full connection (`/mcp`) teaches: long instructions about form, register,
+layers and balance, warnings as a part is written, a review with a score, the
+next step from `what_next`. The free one is for a composer who needs none of
+that. It lists the tools that do as they're told, says how they work in a few
+lines, and its replies tell what was done.
+
+Why it's there: the soundtrack's first 30 tracks, made on 22 and 23 October
+2026, are the ones you liked nearly all of. The instructions had 9,000
+characters then and nothing warned while a part was written; by November they
+had 25,000. The rules were each made from a verdict on one song, and the songs
+made by following them came out thinner and more alike, while one composed
+freely was liked far more than every version made step by step.
+
+Connect Claude Code to it beside the full one (the token is the one File >
+Connect Claude Code shows):
+
+    claude mcp add --transport http famitracker-free http://127.0.0.1:46600/mcp/free --header "Authorization: Bearer <token>"
+
+What's different there:
+
+- **No advice.** No `what_next`, `check_song`, `review_arrangement`, `polish`,
+  `mix`, `grow_melody`, recipes or style guide, none of the tools that write
+  chords, drums or melodies by themselves, and no warnings about a high melody
+  or notes outside a key. A reply still says when notes can't play at all (an
+  instrument of another chip).
+- **As written.** Notes go in exactly as given, without the few cents' nudge the
+  full connection gives notes that would click on the 2A03's pulses
+  (`write_parts` does it when asked, `avoid_clicks`; `listen` hears clicks).
+- **`write_parts`** writes the whole band in one call and one Ctrl+Z, or
+  nothing when a part has a mistake. With `channels` and a pitch like
+  `C-4/A-3/F-3`, a chord goes over several channels.
+- **Between the rows.** A beat like 1.3333 waits for its moment with `Gxx`
+  instead of moving to the nearest row, so triplets are triplets. Runs with
+  more notes than rows need more rows a beat (`set_meter`, `rows_per_beat`).
+- **`write_rows` and `read_rows`** give the pattern itself as text, a line a row
+  (`C-4 0A F 047 V02`), for everything else FamiTracker can do.
+
+The full connection and the small set stay as they are, and both can be
+connected at once. FamiTracker's own windows (What next, Problems, Ask) don't
+use it.
+
 ### Hermes Agent
 
 [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)

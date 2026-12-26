@@ -35,6 +35,8 @@
 // - POST /mcp/core: a small set of them for local models, which struggle
 //   with 50 tools and long instructions (ToolSet::CoreTools), with short
 //   instructions (ToolSet::CoreInstructions) and no recipes.
+// - POST /mcp/free: the tools that do as they're told, for composing without
+//   advice (ToolSet::FreeTools, FreeInstructions), and no recipes.
 // - GET /files/<name>: an OGG file export_for_game saved next to the song, for
 //   a client on another computer, which gets the link in its reply. Those links carry a code of their own in the
 //   address (?code=, FilesCode), so a browser opens them without the access

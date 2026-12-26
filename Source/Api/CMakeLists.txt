@@ -125,6 +125,7 @@ add_library(ftapi STATIC
 	StyleGuide.cpp
 	Tools.cpp
 	CoreSet.cpp
+	FreeSet.cpp
 	WhatNext.cpp
 	NextSteps.cpp
 	Listen.cpp

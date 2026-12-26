@@ -1323,6 +1323,9 @@
     <ClCompile Include="Source\Api\CoreSet.cpp">
       <Filter>Claude Code (MCP)</Filter>
     </ClCompile>
+    <ClCompile Include="Source\Api\FreeSet.cpp">
+      <Filter>Claude Code (MCP)</Filter>
+    </ClCompile>
     <ClCompile Include="Source\Api\WhatNext.cpp">
       <Filter>Claude Code (MCP)</Filter>
     </ClCompile>

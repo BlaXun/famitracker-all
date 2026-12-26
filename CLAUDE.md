@@ -51,6 +51,18 @@ asking before the channels of the others are cleared. A module with one chip
 is saved byte for byte as 0.4.6 saves it; NSF export refuses several chips
 and the 5B, which OGG and WAV export play. See Gotchas.
 
+The free connection (`/mcp/free`, from `feat-free-composing`; MCP.md,
+"Composing freely"): `ToolSet::FreeTools`, `FreeInfo` and `FreeInstructions` in
+`Source/Api/FreeSet.cpp`, `Caller::Free`, and three tools of its own in
+`Tools.cpp` (`write_parts`, `read_rows`, `write_rows`, kept in `m_Extras`, so
+`List()` and the other connections don't have them). `Session::Free` puts beats
+between the rows with `Gxx` (`PlaceBetweenRows`) and swaps `WritingWarnings` for
+`SilentNotes`; `Session::AsWritten` leaves out `SmoothChanges`. Keep it free: no
+rule of taste, however good the song it came from, goes into its texts or its
+replies. New checks and advice belong on `/mcp`. `TestFreeConnection` holds its
+instructions under a tenth of the full set's and its texts free of tools it
+doesn't have.
+
 Working on what_next and the review: only one branch at a time changes
 `what_next`, the review (`ReviewTool`, `check_song`'s arranging findings) or
 the kinds' pools (`KINDS` in `WhatNext.cpp`, `NextPicksOf`, the flavours);

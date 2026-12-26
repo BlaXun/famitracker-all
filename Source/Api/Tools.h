@@ -119,9 +119,10 @@ struct Caller {
 	// so save_song and export_for_game save a song without a file into FamiTracker's Songs folder
 	bool Client;
 	bool Core;				// asked through the small set (/mcp/core), whose replies name only its tools
+	bool Free;				// asked through the free connection (/mcp/free), which writes what it's given and gives no advice
 	// Asked from another computer (HandleMcp: a peer that isn't this one), whose paths are never taken (open_song's path)
 	bool Remote;
-	Caller() : Client(false), Core(false), Remote(false) {}
+	Caller() : Client(false), Core(false), Free(false), Remote(false) {}
 };
 
 class ToolSet {
@@ -129,7 +130,7 @@ public:
 	explicit ToolSet(SongHost &Host);
 
 	const std::vector<ToolInfo> &List() const { return m_Tools; }
-	bool Has(const std::string &Name) const;
+	bool Has(const std::string &Name) const;	// one of List's
 	ToolResult Call(const std::string &Name, const Json &Arguments, const Caller &Who = Caller());
 	// What a call with arguments the tool doesn't take is told (a local model's guess, like find_sound's "words" for its
 	// query): each one named, with the argument it likely meant, and the tool's own arguments; empty when the tool takes
@@ -185,6 +186,17 @@ public:
 	// The full set's tools that aren't in the small set
 	std::vector<std::string> OtherTools() const;
 
+	// The free connection (/mcp/free, FreeSet.cpp): the tools that do what they're told and no more, and three of its own
+	// (Extras: write_parts, read_rows, write_rows), for a composer who wants no advice. None of the tools that write the
+	// music themselves, judge it or say what comes next
+	const std::vector<ToolInfo> &Extras() const { return m_Extras; }
+	static const std::vector<std::string> &FreeTools();
+	static bool IsFreeTool(const std::string &Name);
+	std::vector<ToolInfo> FreeList() const;		// as /mcp/free lists them, in FreeTools' order, with FreeInfo's texts
+	static ToolInfo FreeInfo(const ToolInfo &Full, const std::vector<std::string> &Others);
+	std::vector<std::string> NotFreeTools() const;	// the full set's tools that aren't in it
+	static std::string FreeInstructions();
+
 	// For the client: how to use the tools, and how to write music that doesn't sound plain
 	static std::string Instructions();
 	// The same for the small set, short enough for a local model, with the craft and the rules that decide how
@@ -208,7 +220,9 @@ private:
 	void NameChangedSong(const std::string &Name, const Json &Args, ToolResult &Result, const Caller &Who);
 
 	SongHost &m_Host;
+	const ToolInfo *Find(const std::string &Name) const;	// in List or Extras; 0 for none
 	std::vector<ToolInfo> m_Tools;
+	std::vector<ToolInfo> m_Extras;
 	std::string m_FailedCall;	// the call that changes the song and failed last, while no change came after it ("" for none)
 };
 

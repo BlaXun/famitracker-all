@@ -216,9 +216,10 @@ bool DecodeHeaderValue(const std::string &Value, std::string &Out)
 // the protocol
 struct Endpoint {
 	bool Core;
+	bool Free;		// /mcp/free: the tools that do as they're told, without advice (FreeSet.cpp)
 	Caller Who;
 	std::string Version;
-	Endpoint() : Core(false) {}
+	Endpoint() : Core(false), Free(false) {}
 };
 
 // A reply may link a resource (resource_link) from 2025-06-18 on; every version may carry one (an embedded resource)
@@ -258,11 +259,12 @@ Json ModernMeta(const McpConfig &Config)
 Json ToolsJson(const ToolSet &Tools, const Endpoint &E)
 {
 	Json List = Json::MakeArray();
-	for (size_t i = 0; i < Tools.List().size(); ++i) {
-		if (E.Core && !ToolSet::IsCoreTool(Tools.List()[i].Name))
+	const std::vector<ToolInfo> Shown = E.Free ? Tools.FreeList() : Tools.List();
+	for (size_t i = 0; i < Shown.size(); ++i) {
+		if (E.Core && !ToolSet::IsCoreTool(Shown[i].Name))
 			continue;
 		// The small set's own short texts (CoreSet.cpp)
-		const ToolInfo Info = E.Core ? ToolSet::CoreInfo(Tools.List()[i]) : Tools.List()[i];
+		const ToolInfo Info = E.Core ? ToolSet::CoreInfo(Shown[i]) : Shown[i];
 		Json Tool = Json::MakeObject();
 		Tool.Set("name", Info.Name);
 		Tool.Set("title", Info.Title);
@@ -290,7 +292,13 @@ bool CallTool(ToolSet &Tools, const Endpoint &E, const Json &Params, Json &Out, 
 		ErrorText = "tools/call needs the tool's name.";
 		return false;
 	}
-	if (!Tools.Has(pName->String())) {
+	if (E.Free && !ToolSet::IsFreeTool(pName->String())) {
+		ErrorCode = INVALID_PARAMS;
+		ErrorText = "Unknown tool: " + pName->String() + ". This is FamiTracker's free connection (/mcp/free), with the tools that do as "
+			"they're told; /mcp has all of them.";
+		return false;
+	}
+	if (!E.Free && !Tools.Has(pName->String())) {
 		ErrorCode = INVALID_PARAMS;
 		ErrorText = "Unknown tool: " + pName->String();
 		return false;
@@ -436,7 +444,7 @@ Json Capabilities(const Endpoint &E)
 	Resources.Set("subscribe", false);
 	Resources.Set("listChanged", false);
 	Capabilities.Set("resources", Resources);
-	if (!E.Core) {
+	if (!E.Core && !E.Free) {
 		Json Prompts = Json::MakeObject();
 		Prompts.Set("listChanged", false);
 		Capabilities.Set("prompts", Prompts);
@@ -446,7 +454,7 @@ Json Capabilities(const Endpoint &E)
 
 std::string InstructionsFor(const Endpoint &E)
 {
-	return E.Core ? ToolSet::CoreInstructions() : ToolSet::Instructions();
+	return E.Core ? ToolSet::CoreInstructions() : E.Free ? ToolSet::FreeInstructions() : ToolSet::Instructions();
 }
 
 // The recipes, as prompts/list gives them
@@ -566,8 +574,9 @@ HttpResponse Modern(const HttpRequest &Request, const McpConfig &Config, ToolSet
 	const bool Prompts = Method == "prompts/list" || Method == "prompts/get";
 	if (Method == "server/discover")
 		return Result(Id, DiscoverResult(Config, E));
-	if (Prompts && E.Core)
-		return Failure(404, Id, METHOD_NOT_FOUND, "Method not found: " + Method + " (the small set of tools has no recipes)");
+	if (Prompts && (E.Core || E.Free))
+		return Failure(404, Id, METHOD_NOT_FOUND, "Method not found: " + Method + (E.Free ? " (the free connection has no recipes)" :
+			" (the small set of tools has no recipes)"));
 	if (Method == "tools/list") {
 		Out = Json::MakeObject();
 		Out.Set("resultType", "complete");
@@ -654,8 +663,9 @@ HttpResponse Legacy(const HttpRequest &Request, const McpConfig &Config, ToolSet
 			return Failure(200, Id, Code, Text);
 		return Result(Id, Out);
 	}
-	if ((Method == "prompts/list" || Method == "prompts/get") && E.Core)
-		return Failure(200, Id, METHOD_NOT_FOUND, "Method not found: " + Method + " (the small set of tools has no recipes)");
+	if ((Method == "prompts/list" || Method == "prompts/get") && (E.Core || E.Free))
+		return Failure(200, Id, METHOD_NOT_FOUND, "Method not found: " + Method + (E.Free ? " (the free connection has no recipes)" :
+			" (the small set of tools has no recipes)"));
 	if (Method == "prompts/list") {
 		Json Out = Json::MakeObject();
 		Out.Set("prompts", PromptsJson());
@@ -804,7 +814,7 @@ HttpResponse HandleMcp(const HttpRequest &Request, const McpConfig &Config, Tool
 		return Failure(403, NoId, ACCESS_DENIED, "FamiTracker only answers computers on a home network (or Tailscale), not " +
 			ValidUtf8(Request.Peer) + ".");
 
-	enum { ROUTE_MCP, ROUTE_CORE, ROUTE_FILES, ROUTE_INBOX, ROUTE_PHONE } Route;
+	enum { ROUTE_MCP, ROUTE_CORE, ROUTE_FREE, ROUTE_FILES, ROUTE_INBOX, ROUTE_PHONE } Route;
 	const std::string Path = Request.Path();
 	std::string Rest;
 	if (Path == "/mcp" || Path == "/mcp/")
@@ -813,6 +823,8 @@ HttpResponse HandleMcp(const HttpRequest &Request, const McpConfig &Config, Tool
 		Route = ROUTE_PHONE;
 	else if (Path == "/mcp/core" || Path == "/mcp/core/")
 		Route = ROUTE_CORE;
+	else if (Path == "/mcp/free" || Path == "/mcp/free/")
+		Route = ROUTE_FREE;
 	else if (Path.compare(0, 7, "/files/") == 0 && Path.size() > 7) {
 		Route = ROUTE_FILES;
 		Rest = Path.substr(7);
@@ -822,7 +834,8 @@ HttpResponse HandleMcp(const HttpRequest &Request, const McpConfig &Config, Tool
 		Rest = Path.substr(7);
 	}
 	else
-		return TextResponse(404, "FamiTracker's MCP endpoint is /mcp (/mcp/core: a small set of the tools, for local models).");
+		return TextResponse(404, "FamiTracker's MCP endpoint is /mcp (/mcp/core: a small set of the tools, for local models; "
+			"/mcp/free: the tools that do as they're told, without advice).");
 
 	// Only to this computer: a web page can't reach it through a renamed host
 	// (DNS rebinding) or from another site
@@ -838,7 +851,7 @@ HttpResponse HandleMcp(const HttpRequest &Request, const McpConfig &Config, Tool
 	if (pOrigin != 0 && !IsLocalOrigin(*pOrigin))
 		return Failure(403, NoId, ACCESS_DENIED, "FamiTracker doesn't answer requests from web pages.");
 
-	if ((Route == ROUTE_MCP || Route == ROUTE_CORE) && Request.Method != "POST")
+	if ((Route == ROUTE_MCP || Route == ROUTE_CORE || Route == ROUTE_FREE) && Request.Method != "POST")
 		return WrongMethod("POST", "FamiTracker's MCP endpoint takes POST requests.");
 	if (Route == ROUTE_FILES && Request.Method != "GET" && Request.Method != "HEAD")
 		return WrongMethod("GET, HEAD", "FamiTracker's /files/ give the files export_for_game saved, by GET.");
@@ -869,6 +882,8 @@ HttpResponse HandleMcp(const HttpRequest &Request, const McpConfig &Config, Tool
 	Endpoint E;
 	E.Core = Route == ROUTE_CORE;
 	E.Who.Core = E.Core;
+	E.Free = Route == ROUTE_FREE;
+	E.Who.Free = E.Free;
 	E.Who.Client = true;	// not FamiTracker's own windows: no File > Save As
 	E.Who.Remote = Remote;	// open_song takes no path from it
 	if (Remote) {
